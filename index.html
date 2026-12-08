@@ -521,7 +521,7 @@ body {
         <i class="bi bi-megaphone me-2 text-primary"></i>Communications &amp; Announcements
       </div>
       <div class="card-body">
-        <p class="small text-muted mb-3">Broadcast messages to all learners or selected users (replaces email / paper distribution of schedules and notices).</p>
+        <p class="small text-muted mb-3">Broadcast messages to all learners or selected users (replaces email / paper distribution of schedules and notices). Messages are published to a live announcements feed so every matching user sees them instantly — even if personal inbox writes are restricted by security rules.</p>
         <div class="mb-3">
           <label class="form-label fw-semibold">Subject</label>
           <input type="text" id="commsSubject" class="form-control" placeholder="e.g. New modules available – complete by end of month">
@@ -630,7 +630,7 @@ body {
   import { getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword,
            onAuthStateChanged, signOut, updateProfile } from "https://www.gstatic.com/firebasejs/12.19.0/firebase-auth.js";
   import { getFirestore, doc, setDoc, getDoc, collection, getDocs, updateDoc, addDoc,
-           serverTimestamp, deleteField, query, orderBy, limit, onSnapshot } from "https://www.gstatic.com/firebasejs/12.19.0/firebase-firestore.js";
+           serverTimestamp, deleteField, query, orderBy, limit, onSnapshot, arrayUnion } from "https://www.gstatic.com/firebasejs/12.19.0/firebase-firestore.js";
 
   const firebaseConfig = {
     apiKey: "AIzaSyAHEqek56zhgzhixoGHr17wFa52h9-F2f8",
@@ -1796,7 +1796,8 @@ const moduleDescriptions = {
   let currentQuiz = [], questionIndex = 0, correctAnswers = 0, quizStartTime = 0, currentWrongIds = [];
   let assigningToUid = null, currentFilter = "all", currentProgressUid = null, currentProgressData = {};
   let userNotifications = [], lastAssignedEmail = null, lastAssignedModules = [], lastAssignedName = "";
-  let notifUnsub = null, unreadPopupShownForIds = new Set(), suppressUnreadPopup = false;
+  let notifUnsub = null, annUnsub = null, unreadPopupShownForIds = new Set(), suppressUnreadPopup = false;
+  let personalNotifications = [], announcementItems = [], readAnnouncementIds = [];
 
   // ========== AUTH ==========
   onAuthStateChanged(auth, async (user) => {
@@ -1899,47 +1900,155 @@ const moduleDescriptions = {
       try { notifUnsub(); } catch (e) {}
     }
     notifUnsub = null;
+    if (typeof annUnsub === "function") {
+      try { annUnsub(); } catch (e) {}
+    }
+    annUnsub = null;
+  }
+
+  function mergeAndRenderNotifications() {
+    // Merge personal + broadcast announcements (dedupe by id)
+    const map = new Map();
+    for (const n of personalNotifications) map.set(n.id, n);
+    for (const n of announcementItems) {
+      if (!map.has(n.id)) map.set(n.id, n);
+    }
+    userNotifications = Array.from(map.values()).sort((a, b) => {
+      const as = a.createdAt?.seconds || 0;
+      const bs = b.createdAt?.seconds || 0;
+      if (bs !== as) return bs - as;
+      return String(b.createdAtStr || "").localeCompare(String(a.createdAtStr || ""));
+    });
+    renderNotifications();
+    buildNav();
+    maybeShowUnreadPopup();
+  }
+
+  function userMatchesAudience(ann) {
+    const audience = ann.audience || "all";
+    if (audience === "all") return true;
+    if (audience === "assigned") {
+      const mods = userProfile?.assignedModules || [];
+      return Array.isArray(mods) && mods.length > 0;
+    }
+    return true;
+  }
+
+  async function loadReadAnnouncementIds(uid) {
+    readAnnouncementIds = [];
+    try {
+      const snap = await getDoc(doc(db, "users", uid));
+      if (snap.exists()) {
+        const data = snap.data() || {};
+        readAnnouncementIds = Array.isArray(data.readAnnouncementIds) ? data.readAnnouncementIds : [];
+        // keep profile in sync if loaded
+        if (userProfile) userProfile.readAnnouncementIds = readAnnouncementIds;
+      }
+    } catch (e) {
+      console.warn("Could not load readAnnouncementIds", e);
+    }
+  }
+
+  function processAnnouncementsSnap(snap) {
+    announcementItems = [];
+    snap.forEach(d => {
+      const a = d.data() || {};
+      if (!userMatchesAudience(a)) return;
+      const id = "ann_" + d.id;
+      const isRead = readAnnouncementIds.includes(d.id) || readAnnouncementIds.includes(id);
+      announcementItems.push({
+        id,
+        annId: d.id,
+        subject: a.subject || "Announcement",
+        body: a.body || "",
+        type: "announcement",
+        read: isRead,
+        createdAt: a.createdAt || null,
+        createdAtStr: a.createdAtStr || "",
+        source: "announcement"
+      });
+    });
+    mergeAndRenderNotifications();
   }
 
   async function loadUserNotifications(uid) {
     stopNotificationListener();
     userNotifications = [];
+    personalNotifications = [];
+    announcementItems = [];
     unreadPopupShownForIds = new Set();
 
-    const applySnap = (snap) => {
-      userNotifications = [];
-      snap.forEach(d => userNotifications.push({ id: d.id, ...d.data() }));
-      userNotifications.sort((a, b) => {
-        const as = a.createdAt?.seconds || 0;
-        const bs = b.createdAt?.seconds || 0;
-        if (bs !== as) return bs - as;
-        return String(b.createdAtStr || "").localeCompare(String(a.createdAtStr || ""));
-      });
-      renderNotifications();
-      buildNav();
-      maybeShowUnreadPopup();
+    await loadReadAnnouncementIds(uid);
+
+    // --- Personal notifications (best-effort) ---
+    const applyPersonal = (snap) => {
+      personalNotifications = [];
+      snap.forEach(d => personalNotifications.push({ id: d.id, ...d.data(), source: "personal" }));
+      mergeAndRenderNotifications();
     };
 
     try {
       const q = query(collection(db, "notifications", uid, "items"), orderBy("createdAt", "desc"), limit(40));
-      notifUnsub = onSnapshot(q, (snap) => applySnap(snap), async (err) => {
-        console.warn("Notification listener (ordered) failed, falling back:", err?.message || err);
+      notifUnsub = onSnapshot(q, (snap) => applyPersonal(snap), async (err) => {
+        console.warn("Personal notification listener failed:", err?.message || err);
         try {
           const snap = await getDocs(collection(db, "notifications", uid, "items"));
-          applySnap(snap);
+          applyPersonal(snap);
         } catch (e2) {
-          console.warn("Notification fallback load failed", e2);
-          renderNotifications();
+          console.warn("Personal notification fallback failed", e2);
+          mergeAndRenderNotifications();
         }
       });
     } catch (e) {
       try {
         const snap = await getDocs(collection(db, "notifications", uid, "items"));
-        applySnap(snap);
+        applyPersonal(snap);
       } catch (e2) {
-        renderNotifications();
+        mergeAndRenderNotifications();
       }
     }
+
+    // --- Global announcements (primary reliable channel) ---
+    const startAnnListener = (ordered) => {
+      try {
+        const base = collection(db, "announcements");
+        const q = ordered ? query(base, orderBy("createdAt", "desc"), limit(40)) : null;
+        const target = ordered ? q : base;
+        annUnsub = onSnapshot(target, (snap) => {
+          if (!ordered) {
+            // client-side sort/limit
+            const docs = snap.docs.slice().sort((a, b) => {
+              const as = a.data().createdAt?.seconds || 0;
+              const bs = b.data().createdAt?.seconds || 0;
+              return bs - as;
+            }).slice(0, 40);
+            // fake snap-like forEach
+            processAnnouncementsSnap({ forEach: (fn) => docs.forEach(fn) });
+          } else {
+            processAnnouncementsSnap(snap);
+          }
+        }, async (err) => {
+          console.warn("Announcement listener failed:", err?.message || err);
+          if (ordered) {
+            // retry without orderBy
+            if (typeof annUnsub === "function") { try { annUnsub(); } catch (_) {} }
+            annUnsub = null;
+            startAnnListener(false);
+          } else {
+            try {
+              const snap = await getDocs(collection(db, "announcements"));
+              processAnnouncementsSnap(snap);
+            } catch (e2) {
+              console.warn("Announcement fallback load failed", e2);
+              mergeAndRenderNotifications();
+            }
+          }
+        });
+      } catch (e) {
+        getDocs(collection(db, "announcements")).then(processAnnouncementsSnap).catch(() => mergeAndRenderNotifications());
+      }
+    };
+    startAnnListener(true);
   }
 
   function renderNotifications() {
@@ -1956,7 +2065,7 @@ const moduleDescriptions = {
     }
 
     homePanel?.classList.remove("d-none");
-    const html = userNotifications.slice(0, 15).map(n => `
+    const html = userNotifications.slice(0, 20).map(n => `
       <div class="notif-item ${n.read ? '' : 'unread'}" data-notif-id="${n.id}">
         <div class="d-flex justify-content-between gap-2 align-items-start">
           <strong class="small">${escapeHtml(n.subject || 'Notification')}</strong>
@@ -1998,21 +2107,14 @@ const moduleDescriptions = {
     const modalEl = document.getElementById("unreadNotifModal");
     const isOpen = modalEl && modalEl.classList.contains("show");
 
-    // If modal already open, just refresh its content
     if (isOpen) {
       showUnreadNotificationsPopup(unread);
       unread.forEach(n => unreadPopupShownForIds.add(n.id));
       return;
     }
 
-    // Always alert when unread notifications exist (including after login / real-time updates)
-    // Avoid re-popping the same set immediately after user closes without reading —
-    // but DO pop again if any NEW unread id appears.
     const newUnread = unread.filter(n => !unreadPopupShownForIds.has(n.id));
-    if (newUnread.length === 0 && unreadPopupShownForIds.size > 0) {
-      // User already saw this exact set; do not spam. New messages will reset via new ids.
-      return;
-    }
+    if (newUnread.length === 0 && unreadPopupShownForIds.size > 0) return;
 
     unread.forEach(n => unreadPopupShownForIds.add(n.id));
     showUnreadNotificationsPopup(unread);
@@ -2061,28 +2163,43 @@ const moduleDescriptions = {
 
   async function markNotificationRead(notifId) {
     if (!currentUser || !notifId) return;
-    try {
-      await updateDoc(doc(db, "notifications", currentUser.uid, "items", notifId), { read: true });
-    } catch (e) {
-      console.warn("Failed to mark notification read", e);
-    }
     const n = userNotifications.find(x => x.id === notifId);
-    if (n) n.read = true;
-    renderNotifications();
-    buildNav();
+
+    if (n && n.source === "announcement") {
+      const realId = n.annId || String(notifId).replace(/^ann_/, "");
+      try {
+        await updateDoc(doc(db, "users", currentUser.uid), {
+          readAnnouncementIds: arrayUnion(realId)
+        });
+        if (!readAnnouncementIds.includes(realId)) readAnnouncementIds.push(realId);
+      } catch (e) {
+        console.warn("Failed to mark announcement read on user doc", e);
+        // local fallback so UI still updates this session
+        if (!readAnnouncementIds.includes(realId)) readAnnouncementIds.push(realId);
+      }
+      n.read = true;
+      const ai = announcementItems.find(x => x.id === notifId);
+      if (ai) ai.read = true;
+    } else {
+      try {
+        await updateDoc(doc(db, "notifications", currentUser.uid, "items", notifId), { read: true });
+      } catch (e) {
+        console.warn("Failed to mark personal notification read", e);
+      }
+      if (n) n.read = true;
+      const pn = personalNotifications.find(x => x.id === notifId);
+      if (pn) pn.read = true;
+    }
+
+    mergeAndRenderNotifications();
   }
 
   async function markAllNotificationsRead() {
     if (!currentUser) return;
     const unread = userNotifications.filter(n => !n.read);
     for (const n of unread) {
-      try {
-        await updateDoc(doc(db, "notifications", currentUser.uid, "items", n.id), { read: true });
-        n.read = true;
-      } catch (e) {}
+      await markNotificationRead(n.id);
     }
-    renderNotifications();
-    buildNav();
     bootstrap.Modal.getInstance(document.getElementById("unreadNotifModal"))?.hide();
   }
 
@@ -2821,6 +2938,7 @@ Act 29 Mining Training Platform`
     const body = document.getElementById("commsBody").value.trim();
     const audience = document.getElementById("commsAudience").value;
     if (!subject || !body) { alert("Please enter subject and message."); return; }
+    if (!currentUser) { alert("You must be logged in as admin."); return; }
 
     const btn = document.getElementById("btnSendComms") || document.querySelector('button[onclick="sendAnnouncement()"]');
     const originalHtml = btn ? btn.innerHTML : "";
@@ -2830,20 +2948,30 @@ Act 29 Mining Training Platform`
     }
 
     const timestamp = new Date().toLocaleString("en-ZA", { timeZone: "Africa/Johannesburg" });
+
+    // 1) PRIMARY: write global announcement (all users listen to this)
     let annOk = false;
+    let annError = null;
     try {
       await addDoc(collection(db, "announcements"), {
-        subject, body, audience, createdBy: currentUser.uid,
-        createdByName: userProfile?.fullName || currentUser.email,
-        createdAt: serverTimestamp(), createdAtStr: timestamp
+        subject,
+        body,
+        audience: audience || "all",
+        createdBy: currentUser.uid,
+        createdByName: userProfile?.fullName || currentUser.email || "Admin",
+        createdAt: serverTimestamp(),
+        createdAtStr: timestamp
       });
       annOk = true;
     } catch (e) {
-      console.warn("Could not store announcement history (still sending notifications):", e);
+      annError = e?.message || String(e);
+      console.error("Announcement write failed:", e);
     }
 
-    let count = 0;
-    let failCount = 0;
+    // 2) SECONDARY (best-effort): personal inbox copies for faster legacy path
+    let personalOk = 0;
+    let personalFail = 0;
+    let userCount = 0;
     try {
       const usersSnap = await getDocs(collection(db, "users"));
       const targets = [];
@@ -2852,34 +2980,41 @@ Act 29 Mining Training Platform`
         if (audience === "assigned" && !(u.assignedModules && u.assignedModules.length > 0)) return;
         targets.push(d.id);
       });
-
-      // Send in parallel batches for speed
-      const batchSize = 8;
+      userCount = targets.length;
+      const batchSize = 10;
       for (let i = 0; i < targets.length; i += batchSize) {
         const batch = targets.slice(i, i + batchSize);
         const results = await Promise.all(batch.map(uid => createNotification(uid, subject, body, "announcement")));
-        results.forEach(ok => { if (ok) count++; else failCount++; });
+        results.forEach(ok => { if (ok) personalOk++; else personalFail++; });
       }
     } catch (e) {
-      console.error("Failed to load users for announcement", e);
-      alert("Could not load users list. Please check Firestore rules / connection and try again.");
-      if (btn) { btn.disabled = false; btn.innerHTML = originalHtml; }
-      return;
+      console.warn("Personal notification fan-out failed (announcement channel still used):", e);
     }
 
     document.getElementById("commsSubject").value = "";
     document.getElementById("commsBody").value = "";
     if (btn) { btn.disabled = false; btn.innerHTML = originalHtml; }
 
-    if (count > 0) {
-      alert(`Communication sent instantly to ${count} user(s).` + (failCount ? ` (${failCount} failed)` : "") + (annOk ? "" : "\n(Note: announcement history log may be incomplete.)"));
-    } else {
-      alert("No users received the communication. Check audience filter and that users exist.");
-    }
-    // Also refresh current user's own notifications (admin may be in audience)
-    if (currentUser) {
-      // onSnapshot will pick up automatically; force popup reset for admin self
+    if (annOk) {
+      alert(
+        "Communication published successfully.\n\n" +
+        "All matching users will see it instantly in their notifications and unread popup.\n" +
+        (userCount ? `Audience size: ${userCount} user(s).` : "Audience: all users (via announcements feed).") +
+        (personalOk ? `\nPersonal inbox copies: ${personalOk}.` : "") +
+        (personalFail ? `\nNote: ${personalFail} personal inbox write(s) were blocked by security rules — users still receive the announcement feed.` : "")
+      );
+      // Force local refresh for admin
       unreadPopupShownForIds = new Set();
+      if (currentUser) {
+        // announcements listener will update automatically
+      }
+    } else {
+      alert(
+        "Could not publish communication.\n\n" +
+        "Firestore blocked writing to the announcements collection.\n" +
+        (annError ? ("Error: " + annError + "\n\n") : "") +
+        "Fix: In Firebase Console → Firestore → Rules, allow authenticated admins to create documents in /announcements, and allow all authenticated users to read them."
+      );
     }
     loadAdminComms();
   };
