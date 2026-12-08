@@ -99,6 +99,11 @@ body {
 .notif-item.unread { border-left-color: var(--accent); background: #fffbeb; }
 .assignment-log-item { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 1rem; margin-bottom: .7rem; color: var(--text-primary); }
 .comms-preview { max-height: 120px; overflow-y: auto; font-size: .9rem; }
+
+.unread-popup-item { border-left: 4px solid var(--accent); background: #fffbeb; border-radius: 10px; padding: .9rem 1rem; margin-bottom: .75rem; }
+.unread-popup-item .subject { font-weight: 700; color: #0f172a; }
+.notif-toast-badge { position: fixed; bottom: 24px; right: 24px; z-index: 1080; max-width: 360px; }
+
 .honeypot { position: absolute; left: -9999px; opacity: 0; height: 0; width: 0; }
 @media (max-width: 991.98px) {
   .navbar-collapse { background: #fff; border-radius: 0 0 12px 12px; box-shadow: 0 10px 28px rgba(0,0,0,0.14); padding: .7rem 1rem 1.1rem; }
@@ -265,6 +270,31 @@ body {
           <button type="button" class="btn btn-outline-secondary w-100 w-sm-auto" data-bs-dismiss="modal">Cancel</button>
           <button type="button" class="btn btn-warning w-100 w-sm-auto" id="btnExitRestart"><i class="bi bi-arrow-counterclockwise me-1"></i>Restart</button>
           <button type="button" class="btn btn-primary w-100 w-sm-auto" id="btnExitContinue"><i class="bi bi-bookmark-check me-1"></i>Continue Later</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+
+  <!-- Unread Notifications Popup Modal -->
+  <div class="modal fade" id="unreadNotifModal" tabindex="-1" aria-labelledby="unreadNotifModalLabel" aria-hidden="true" data-bs-backdrop="static">
+    <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable">
+      <div class="modal-content text-dark">
+        <div class="modal-header border-0 pb-0">
+          <h5 class="modal-title fw-bold" id="unreadNotifModalLabel">
+            <i class="bi bi-bell-fill me-2 text-warning"></i>Unread Notifications
+            <span class="badge bg-danger ms-2" id="unreadNotifCount">0</span>
+          </h5>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+        </div>
+        <div class="modal-body" id="unreadNotifBody">
+          <p class="text-muted small">You have unread messages from Training Admin.</p>
+        </div>
+        <div class="modal-footer border-0 pt-0 flex-column flex-sm-row gap-2">
+          <button type="button" class="btn btn-outline-secondary w-100 w-sm-auto" data-bs-dismiss="modal">Close</button>
+          <button type="button" class="btn btn-primary w-100 w-sm-auto" id="btnMarkAllUnreadRead">
+            <i class="bi bi-check2-all me-1"></i>Mark all as read
+          </button>
         </div>
       </div>
     </div>
@@ -507,7 +537,7 @@ body {
             <option value="assigned">Users with at least one assigned module</option>
           </select>
         </div>
-        <button class="btn btn-primary" onclick="sendAnnouncement()"><i class="bi bi-send me-1"></i>Send Communication</button>
+        <button class="btn btn-primary" id="btnSendComms" onclick="sendAnnouncement()"><i class="bi bi-send me-1"></i>Send Communication</button>
         <hr class="my-4">
         <h6 class="fw-bold text-dark">Recent Communications</h6>
         <div id="adminCommsList" class="comms-preview"></div>
@@ -600,7 +630,7 @@ body {
   import { getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword,
            onAuthStateChanged, signOut, updateProfile } from "https://www.gstatic.com/firebasejs/12.19.0/firebase-auth.js";
   import { getFirestore, doc, setDoc, getDoc, collection, getDocs, updateDoc, addDoc,
-           serverTimestamp, deleteField, query, orderBy, limit } from "https://www.gstatic.com/firebasejs/12.19.0/firebase-firestore.js";
+           serverTimestamp, deleteField, query, orderBy, limit, onSnapshot } from "https://www.gstatic.com/firebasejs/12.19.0/firebase-firestore.js";
 
   const firebaseConfig = {
     apiKey: "AIzaSyAHEqek56zhgzhixoGHr17wFa52h9-F2f8",
@@ -1766,6 +1796,7 @@ const moduleDescriptions = {
   let currentQuiz = [], questionIndex = 0, correctAnswers = 0, quizStartTime = 0, currentWrongIds = [];
   let assigningToUid = null, currentFilter = "all", currentProgressUid = null, currentProgressData = {};
   let userNotifications = [], lastAssignedEmail = null, lastAssignedModules = [], lastAssignedName = "";
+  let notifUnsub = null, unreadPopupShownForIds = new Set(), suppressUnreadPopup = false;
 
   // ========== AUTH ==========
   onAuthStateChanged(auth, async (user) => {
@@ -1778,7 +1809,9 @@ const moduleDescriptions = {
       showHome();
       document.getElementById('authScreen').classList.add('d-none');
     } else {
+      stopNotificationListener();
       currentUser = null; userProfile = null; scores = {}; userNotifications = [];
+      unreadPopupShownForIds = new Set();
       document.getElementById('authScreen').classList.remove('d-none');
       hideAllScreens();
       document.getElementById('navLinks').innerHTML = "";
@@ -1861,52 +1894,196 @@ const moduleDescriptions = {
     await setDoc(doc(db, "progress", currentUser.uid, "modules", moduleKey), payload, { merge: true });
   }
 
+  function stopNotificationListener() {
+    if (typeof notifUnsub === "function") {
+      try { notifUnsub(); } catch (e) {}
+    }
+    notifUnsub = null;
+  }
+
   async function loadUserNotifications(uid) {
+    stopNotificationListener();
     userNotifications = [];
-    try {
-      const q = query(collection(db, "notifications", uid, "items"), orderBy("createdAt", "desc"), limit(30));
-      const snap = await getDocs(q);
+    unreadPopupShownForIds = new Set();
+
+    const applySnap = (snap) => {
+      userNotifications = [];
       snap.forEach(d => userNotifications.push({ id: d.id, ...d.data() }));
+      userNotifications.sort((a, b) => {
+        const as = a.createdAt?.seconds || 0;
+        const bs = b.createdAt?.seconds || 0;
+        if (bs !== as) return bs - as;
+        return String(b.createdAtStr || "").localeCompare(String(a.createdAtStr || ""));
+      });
+      renderNotifications();
+      buildNav();
+      maybeShowUnreadPopup();
+    };
+
+    try {
+      const q = query(collection(db, "notifications", uid, "items"), orderBy("createdAt", "desc"), limit(40));
+      notifUnsub = onSnapshot(q, (snap) => applySnap(snap), async (err) => {
+        console.warn("Notification listener (ordered) failed, falling back:", err?.message || err);
+        try {
+          const snap = await getDocs(collection(db, "notifications", uid, "items"));
+          applySnap(snap);
+        } catch (e2) {
+          console.warn("Notification fallback load failed", e2);
+          renderNotifications();
+        }
+      });
     } catch (e) {
       try {
         const snap = await getDocs(collection(db, "notifications", uid, "items"));
-        snap.forEach(d => userNotifications.push({ id: d.id, ...d.data() }));
-        userNotifications.sort((a,b) => (b.createdAt?.seconds||0) - (a.createdAt?.seconds||0));
-      } catch (e2) {}
+        applySnap(snap);
+      } catch (e2) {
+        renderNotifications();
+      }
     }
-    renderNotifications();
   }
 
   function renderNotifications() {
     const homeList = document.getElementById("homeNotifList");
     const dashList = document.getElementById("dashNotifList");
     const homePanel = document.getElementById("homeNotifications");
-    if (!homeList) return;
+    if (!homeList && !dashList) return;
+
     if (userNotifications.length === 0) {
       homePanel?.classList.add("d-none");
+      if (homeList) homeList.innerHTML = "";
       if (dashList) dashList.innerHTML = '<p class="text-muted small mb-0">No notifications yet.</p>';
       return;
     }
+
     homePanel?.classList.remove("d-none");
-    const html = userNotifications.slice(0, 10).map(n => `
-      <div class="notif-item ${n.read ? '' : 'unread'}">
-        <div class="d-flex justify-content-between gap-2">
-          <strong class="small">${n.subject || 'Notification'}</strong>
-          <small class="text-muted">${n.createdAtStr || ''}</small>
+    const html = userNotifications.slice(0, 15).map(n => `
+      <div class="notif-item ${n.read ? '' : 'unread'}" data-notif-id="${n.id}">
+        <div class="d-flex justify-content-between gap-2 align-items-start">
+          <strong class="small">${escapeHtml(n.subject || 'Notification')}</strong>
+          <small class="text-muted text-nowrap">${escapeHtml(n.createdAtStr || '')}</small>
         </div>
-        <div class="small mt-1">${n.body || ''}</div>
+        <div class="small mt-1">${escapeHtml(n.body || '')}</div>
+        ${!n.read ? `<div class="mt-2"><button type="button" class="btn btn-sm btn-outline-primary btn-mark-one" data-id="${n.id}">Mark as read</button></div>` : ''}
       </div>`).join('');
-    homeList.innerHTML = html;
+
+    if (homeList) homeList.innerHTML = html;
     if (dashList) dashList.innerHTML = html || '<p class="text-muted small mb-0">No notifications yet.</p>';
+
+    document.querySelectorAll(".btn-mark-one").forEach(btn => {
+      btn.addEventListener("click", async (ev) => {
+        ev.preventDefault();
+        const id = btn.getAttribute("data-id");
+        await markNotificationRead(id);
+      });
+    });
+  }
+
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function getUnreadNotifications() {
+    return userNotifications.filter(n => !n.read);
+  }
+
+  function maybeShowUnreadPopup() {
+    if (suppressUnreadPopup || !currentUser) return;
+    const unread = getUnreadNotifications();
+    if (unread.length === 0) return;
+
+    const modalEl = document.getElementById("unreadNotifModal");
+    const isOpen = modalEl && modalEl.classList.contains("show");
+
+    // If modal already open, just refresh its content
+    if (isOpen) {
+      showUnreadNotificationsPopup(unread);
+      unread.forEach(n => unreadPopupShownForIds.add(n.id));
+      return;
+    }
+
+    // Always alert when unread notifications exist (including after login / real-time updates)
+    // Avoid re-popping the same set immediately after user closes without reading —
+    // but DO pop again if any NEW unread id appears.
+    const newUnread = unread.filter(n => !unreadPopupShownForIds.has(n.id));
+    if (newUnread.length === 0 && unreadPopupShownForIds.size > 0) {
+      // User already saw this exact set; do not spam. New messages will reset via new ids.
+      return;
+    }
+
+    unread.forEach(n => unreadPopupShownForIds.add(n.id));
+    showUnreadNotificationsPopup(unread);
+  }
+
+  function showUnreadNotificationsPopup(unreadList) {
+    const list = unreadList || getUnreadNotifications();
+    if (!list.length) return;
+    const body = document.getElementById("unreadNotifBody");
+    const countEl = document.getElementById("unreadNotifCount");
+    if (!body || !countEl) return;
+    countEl.textContent = String(list.length);
+    body.innerHTML = list.map(n => `
+      <div class="unread-popup-item" data-notif-id="${n.id}">
+        <div class="d-flex justify-content-between gap-2">
+          <div class="subject">${escapeHtml(n.subject || "Notification")}</div>
+          <small class="text-muted text-nowrap">${escapeHtml(n.createdAtStr || "")}</small>
+        </div>
+        <div class="small mt-2 text-dark">${escapeHtml(n.body || "")}</div>
+        <div class="mt-2">
+          <button type="button" class="btn btn-sm btn-primary btn-mark-one-popup" data-id="${n.id}">
+            <i class="bi bi-check2 me-1"></i>Mark as read
+          </button>
+        </div>
+      </div>`).join("");
+
+    body.querySelectorAll(".btn-mark-one-popup").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        const id = btn.getAttribute("data-id");
+        await markNotificationRead(id);
+        const remaining = getUnreadNotifications();
+        if (remaining.length === 0) {
+          bootstrap.Modal.getInstance(document.getElementById("unreadNotifModal"))?.hide();
+        } else {
+          showUnreadNotificationsPopup(remaining);
+        }
+      });
+    });
+
+    const modalEl = document.getElementById("unreadNotifModal");
+    if (modalEl) {
+      const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
+      modal.show();
+    }
+  }
+
+  async function markNotificationRead(notifId) {
+    if (!currentUser || !notifId) return;
+    try {
+      await updateDoc(doc(db, "notifications", currentUser.uid, "items", notifId), { read: true });
+    } catch (e) {
+      console.warn("Failed to mark notification read", e);
+    }
+    const n = userNotifications.find(x => x.id === notifId);
+    if (n) n.read = true;
+    renderNotifications();
+    buildNav();
   }
 
   async function markAllNotificationsRead() {
     if (!currentUser) return;
-    for (const n of userNotifications.filter(n => !n.read)) {
-      try { await updateDoc(doc(db, "notifications", currentUser.uid, "items", n.id), { read: true }); n.read = true; } catch (e) {}
+    const unread = userNotifications.filter(n => !n.read);
+    for (const n of unread) {
+      try {
+        await updateDoc(doc(db, "notifications", currentUser.uid, "items", n.id), { read: true });
+        n.read = true;
+      } catch (e) {}
     }
     renderNotifications();
     buildNav();
+    bootstrap.Modal.getInstance(document.getElementById("unreadNotifModal"))?.hide();
   }
 
   async function createNotification(uid, subject, body, type = "info") {
@@ -1915,7 +2092,11 @@ const moduleDescriptions = {
       await addDoc(collection(db, "notifications", uid, "items"), {
         subject, body, type, read: false, createdAt: serverTimestamp(), createdAtStr
       });
-    } catch (e) {}
+      return true;
+    } catch (e) {
+      console.error("createNotification failed for", uid, e);
+      return false;
+    }
   }
 
   // ========== NAV / SCREENS ==========
@@ -1992,8 +2173,20 @@ const moduleDescriptions = {
     items.innerHTML = html;
   }
 
-  function showHome() { showScreen("welcomeScreen"); renderNotifications(); }
-  function showDashboard() { renderCompletedModules(); renderNotifications(); showScreen("dashboardScreen"); }
+  function showHome() {
+    showScreen("welcomeScreen");
+    renderNotifications();
+    // Force reminder popup for any still-unread notifications
+    unreadPopupShownForIds = new Set();
+    maybeShowUnreadPopup();
+  }
+  function showDashboard() {
+    renderCompletedModules();
+    renderNotifications();
+    showScreen("dashboardScreen");
+    unreadPopupShownForIds = new Set();
+    maybeShowUnreadPopup();
+  }
 
   // ========== MODULES / QUIZ / CERT (core logic identical to previous version) ==========
   function getVisibleModules() {
@@ -2628,45 +2821,104 @@ Act 29 Mining Training Platform`
     const body = document.getElementById("commsBody").value.trim();
     const audience = document.getElementById("commsAudience").value;
     if (!subject || !body) { alert("Please enter subject and message."); return; }
+
+    const btn = document.getElementById("btnSendComms") || document.querySelector('button[onclick="sendAnnouncement()"]');
+    const originalHtml = btn ? btn.innerHTML : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Sending…';
+    }
+
     const timestamp = new Date().toLocaleString("en-ZA", { timeZone: "Africa/Johannesburg" });
+    let annOk = false;
     try {
       await addDoc(collection(db, "announcements"), {
         subject, body, audience, createdBy: currentUser.uid,
         createdByName: userProfile?.fullName || currentUser.email,
         createdAt: serverTimestamp(), createdAtStr: timestamp
       });
-    } catch (e) {}
-    const usersSnap = await getDocs(collection(db, "users"));
-    let count = 0;
-    for (const d of usersSnap.docs) {
-      const u = d.data();
-      if (audience === "assigned" && !(u.assignedModules && u.assignedModules.length > 0)) continue;
-      await createNotification(d.id, subject, body, "announcement");
-      count++;
+      annOk = true;
+    } catch (e) {
+      console.warn("Could not store announcement history (still sending notifications):", e);
     }
+
+    let count = 0;
+    let failCount = 0;
+    try {
+      const usersSnap = await getDocs(collection(db, "users"));
+      const targets = [];
+      usersSnap.forEach(d => {
+        const u = d.data() || {};
+        if (audience === "assigned" && !(u.assignedModules && u.assignedModules.length > 0)) return;
+        targets.push(d.id);
+      });
+
+      // Send in parallel batches for speed
+      const batchSize = 8;
+      for (let i = 0; i < targets.length; i += batchSize) {
+        const batch = targets.slice(i, i + batchSize);
+        const results = await Promise.all(batch.map(uid => createNotification(uid, subject, body, "announcement")));
+        results.forEach(ok => { if (ok) count++; else failCount++; });
+      }
+    } catch (e) {
+      console.error("Failed to load users for announcement", e);
+      alert("Could not load users list. Please check Firestore rules / connection and try again.");
+      if (btn) { btn.disabled = false; btn.innerHTML = originalHtml; }
+      return;
+    }
+
     document.getElementById("commsSubject").value = "";
     document.getElementById("commsBody").value = "";
-    alert(`Communication sent to ${count} user(s).`);
+    if (btn) { btn.disabled = false; btn.innerHTML = originalHtml; }
+
+    if (count > 0) {
+      alert(`Communication sent instantly to ${count} user(s).` + (failCount ? ` (${failCount} failed)` : "") + (annOk ? "" : "\n(Note: announcement history log may be incomplete.)"));
+    } else {
+      alert("No users received the communication. Check audience filter and that users exist.");
+    }
+    // Also refresh current user's own notifications (admin may be in audience)
+    if (currentUser) {
+      // onSnapshot will pick up automatically; force popup reset for admin self
+      unreadPopupShownForIds = new Set();
+    }
     loadAdminComms();
   };
 
   async function loadAdminComms() {
     const container = document.getElementById("adminCommsList");
     if (!container) return;
-    try {
-      const q = query(collection(db, "announcements"), orderBy("createdAt", "desc"), limit(10));
-      const snap = await getDocs(q);
-      if (snap.empty) { container.innerHTML = '<p class="text-muted small mb-0">No communications sent yet.</p>'; return; }
-      container.innerHTML = snap.docs.map(d => {
-        const a = d.data();
+    const renderList = (docs) => {
+      if (!docs.length) {
+        container.innerHTML = '<p class="text-muted small mb-0">No communications sent yet.</p>';
+        return;
+      }
+      container.innerHTML = docs.map(d => {
+        const a = d.data ? d.data() : d;
         return `<div class="assignment-log-item mb-2">
-          <div class="d-flex justify-content-between"><strong class="small">${a.subject}</strong><small class="text-muted">${a.createdAtStr || ""}</small></div>
-          <div class="small text-muted mt-1">${(a.body || "").substring(0, 120)}${(a.body||"").length > 120 ? "…" : ""}</div>
-          <small class="text-muted">Audience: ${a.audience} • By: ${a.createdByName || "—"}</small>
+          <div class="d-flex justify-content-between"><strong class="small">${escapeHtml(a.subject || "")}</strong><small class="text-muted">${escapeHtml(a.createdAtStr || "")}</small></div>
+          <div class="small text-muted mt-1">${escapeHtml((a.body || "").substring(0, 120))}${(a.body||"").length > 120 ? "…" : ""}</div>
+          <small class="text-muted">Audience: ${escapeHtml(a.audience || "")} • By: ${escapeHtml(a.createdByName || "—")}</small>
         </div>`;
       }).join("");
+    };
+
+    try {
+      const q = query(collection(db, "announcements"), orderBy("createdAt", "desc"), limit(15));
+      const snap = await getDocs(q);
+      renderList(snap.docs);
     } catch (e) {
-      container.innerHTML = '<p class="text-muted small">Unable to load communications.</p>';
+      // Fallback without composite index / orderBy
+      try {
+        const snap = await getDocs(collection(db, "announcements"));
+        const docs = snap.docs.slice().sort((a, b) => {
+          const as = a.data().createdAt?.seconds || 0;
+          const bs = b.data().createdAt?.seconds || 0;
+          return bs - as;
+        }).slice(0, 15);
+        renderList(docs);
+      } catch (e2) {
+        container.innerHTML = '<p class="text-muted small">Unable to load communications. Sending still works — check Firestore security rules for the announcements collection.</p>';
+      }
     }
   }
 
@@ -2755,6 +3007,11 @@ document.getElementById('contactForm')?.addEventListener('submit', async (e) => 
   window.startQuiz = startQuiz;
   window.openPresentation = openPresentation;
   window.markAllNotificationsRead = markAllNotificationsRead;
+  window.showUnreadNotificationsPopup = showUnreadNotificationsPopup;
+
+  document.getElementById("btnMarkAllUnreadRead")?.addEventListener("click", async () => {
+    await markAllNotificationsRead();
+  });
 </script>
 </body>
 </html>
